@@ -1087,7 +1087,26 @@ static uint32_t _parseHexNumber(
     return value;
 }
 
-// Decodes string escape sequence, returns -1 on failure
+// Diagnoses a `\u` or `\U` escape sequence whose digits, starting at
+// `digitsStart` and parsed up to `cursor`, are not exactly `numDigits` hex
+// digits. The lexer takes the whole run of hex digits as the escape sequence,
+// so a longer run is malformed too, not a shorter escape followed by more text.
+static void _checkUnicodeEscapeDigits(
+    const char* const digitsStart,
+    const char* const cursor,
+    const char* const e,
+    unsigned numDigits,
+    const char* escapeName,
+    DiagnosticSink* sink,
+    SourceLoc loc)
+{
+    if ((size_t(cursor - digitsStart) != numDigits) || ((cursor != e) && _isHexDigit(*cursor)))
+        diagnose(sink, loc, LexerDiagnostics::invalidUnicodeStringEscape, escapeName, numDigits);
+}
+
+// Decodes string escape sequence, returns -1 on failure. The caller diagnoses
+// a failure, except for a `\u` or `\U` escape sequence with the wrong number of
+// digits: that is diagnosed at `loc` here, and decodes to the digits present.
 //
 // Preconditions:
 // - cursor != e      -- there must be at least 1 character
@@ -1095,7 +1114,9 @@ static uint32_t _parseHexNumber(
 static IntegerLiteralValue _decodeStringEscape(
     const char*& cursor,
     const char* const e,
-    bool& outUnicode)
+    bool& outUnicode,
+    DiagnosticSink* sink,
+    SourceLoc loc)
 {
     bool unicode{};
     int64_t value{};
@@ -1182,24 +1203,31 @@ static IntegerLiteralValue _decodeStringEscape(
         case 'x':
             {
                 bool overflow{};
+                bool wellFormed{};
 
                 if ((cursor != e) && (*cursor == '{'))
                 {
                     // \x{...}
 
                     ++cursor;
-                    value = _parseHexNumber(cursor, e, 255U, overflow);
+                    const char* const digitsStart = cursor;
+                    value = _parseHexNumber(cursor, e, size_t(e - cursor), overflow);
+                    wellFormed = (cursor != digitsStart);
 
                     if ((cursor != e) && (*cursor == '}'))
                         ++cursor;
+                    else
+                        wellFormed = false;
                 }
                 else
                 {
                     // \x...
-                    value = _parseHexNumber(cursor, e, 255U, overflow);
+                    const char* const digitsStart = cursor;
+                    value = _parseHexNumber(cursor, e, size_t(e - cursor), overflow);
+                    wellFormed = (cursor != digitsStart);
                 }
 
-                if (overflow)
+                if (overflow || !wellFormed)
                     value = -1;
 
                 break;
@@ -1214,23 +1242,30 @@ static IntegerLiteralValue _decodeStringEscape(
                     // \u{...}
 
                     ++cursor;
-                    value = _parseHexNumber(cursor, e, 255U, overflow);
+                    const char* const digitsStart = cursor;
+                    value = _parseHexNumber(cursor, e, size_t(e - cursor), overflow);
+                    bool wellFormed = (cursor != digitsStart);
 
                     if ((cursor != e) && (*cursor == '}'))
                         ++cursor;
+                    else
+                        wellFormed = false;
 
-                    if (overflow)
+                    if (overflow || !wellFormed)
                         value = -1;
                 }
                 else
                 {
                     // \u...
+                    const char* const digitsStart = cursor;
                     value = _parseHexNumber(cursor, e, 4U, overflow);
 
                     // note: value cannot overflow here (4 hex digits max), so we'll
                     // guard this with assert instead of check to avoid unreachable
                     // branches
                     SLANG_ASSERT(!overflow);
+
+                    _checkUnicodeEscapeDigits(digitsStart, cursor, e, 4U, "u", sink, loc);
                 }
 
                 unicode = true;
@@ -1240,12 +1275,15 @@ static IntegerLiteralValue _decodeStringEscape(
         case 'U':
             {
                 bool overflow{};
+                const char* const digitsStart = cursor;
                 value = _parseHexNumber(cursor, e, 8U, overflow);
 
                 // note: value cannot overflow here (8 hex digits max), so we'll
                 // guard this with assert instead of check to avoid unreachable
                 // branches
                 SLANG_ASSERT(!overflow);
+
+                _checkUnicodeEscapeDigits(digitsStart, cursor, e, 8U, "U", sink, loc);
 
                 unicode = true;
 
@@ -1304,7 +1342,7 @@ IntegerLiteralValue getCharLiteralValue(Token const& token, DiagnosticSink* sink
         // handle escape
         bool unicode{};
         const char* literalStart = cursor;
-        ret = _decodeStringEscape(cursor, e, unicode);
+        ret = _decodeStringEscape(cursor, e, unicode, sink, token.getLoc());
 
         // note: unicode matters only with string literals
         static_cast<void>(unicode);
@@ -1442,17 +1480,11 @@ static void _lexStringLiteralBody(Lexer* lexer, char quote, bool singleChar)
             case 'u':
             case 'x':
                 {
-                    // Hexadecimal 'x' escape has any number of digits.
-                    //
-                    // Unicode 'u' escape has either 4 hex digits or '\u{xxx}' form with
-                    // arbitrary number of digits.
-                    //
-                    // Unicode 'U' escape has either 8 hex digits
-                    StringBuilder sb;
+                    // Only find where the escape sequence ends. Whether it is well-formed
+                    // is checked when the literal's value is decoded, because some string
+                    // tokens are used verbatim instead: a quoted `#include` path such as
+                    // "rtx\utility\common.slangh" contains no escape sequences.
                     const char escapeChar = static_cast<char>(_peek(lexer));
-
-                    sb.append('\\');
-                    sb.append(escapeChar);
                     _advance(lexer);
 
                     bool curlyBraces{};
@@ -1460,10 +1492,7 @@ static void _lexStringLiteralBody(Lexer* lexer, char quote, bool singleChar)
                     {
                         curlyBraces = true;
                         _advance(lexer);
-                        sb.append('{');
                     }
-
-                    size_t numDigits{};
 
                     for (;;)
                     {
@@ -1471,9 +1500,7 @@ static void _lexStringLiteralBody(Lexer* lexer, char quote, bool singleChar)
                         if (('0' <= d) && (d <= '9') || ('a' <= d) && (d <= 'f') ||
                             ('A' <= d) && (d <= 'F'))
                         {
-                            sb.append(static_cast<char>(d));
                             _advance(lexer);
-                            ++numDigits;
                             continue;
                         }
                         else
@@ -1482,53 +1509,8 @@ static void _lexStringLiteralBody(Lexer* lexer, char quote, bool singleChar)
                         }
                     }
 
-                    if (curlyBraces)
-                    {
-                        if (_peek(lexer) == '}')
-                        {
-                            sb.append('}');
-                            _advance(lexer);
-
-                            // check that there's at least one digit
-                            if (numDigits == 0U)
-                                diagnose(
-                                    lexer->getDiagnosticSink(),
-                                    _getSourceLoc(lexer),
-                                    LexerDiagnostics::invalidStringEscape,
-                                    sb.getBuffer());
-                        }
-                        else
-                            diagnose(
-                                lexer->getDiagnosticSink(),
-                                _getSourceLoc(lexer),
-                                LexerDiagnostics::invalidStringEscape,
-                                sb.getBuffer());
-                    }
-                    else
-                    {
-                        if ((escapeChar == 'x') && (numDigits == 0U))
-                            diagnose(
-                                lexer->getDiagnosticSink(),
-                                _getSourceLoc(lexer),
-                                LexerDiagnostics::invalidStringEscape,
-                                sb.getBuffer());
-
-                        if ((escapeChar == 'u') && (numDigits != 4U))
-                            diagnose(
-                                lexer->getDiagnosticSink(),
-                                _getSourceLoc(lexer),
-                                LexerDiagnostics::invalidUnicodeStringEscape,
-                                "u",
-                                4U);
-
-                        if ((escapeChar == 'U') && (numDigits != 8U))
-                            diagnose(
-                                lexer->getDiagnosticSink(),
-                                _getSourceLoc(lexer),
-                                LexerDiagnostics::invalidUnicodeStringEscape,
-                                "U",
-                                8U);
-                    }
+                    if (curlyBraces && (_peek(lexer) == '}'))
+                        _advance(lexer);
 
                     break;
                 }
@@ -1657,7 +1639,8 @@ String getStringLiteralTokenValue(Token const& token, DiagnosticSink* sink)
         // decode escape sequence
         bool unicode{};
         const char* literalStart = cursor;
-        IntegerLiteralValue charValue = _decodeStringEscape(cursor, end, unicode);
+        IntegerLiteralValue charValue =
+            _decodeStringEscape(cursor, end, unicode, sink, token.getLoc());
 
         if (charValue >= 0)
         {
